@@ -227,17 +227,42 @@ class DiffusionUnetMoEImagePolicy(BasePolicy):
             condition_data, condition_mask,
             local_cond=None, global_cond=None,
             generator=None,
+            gt_noise=None,
             # keyword arguments to scheduler.step
             **kwargs
             ):
         model = self.model
         scheduler = self.noise_scheduler
 
-        trajectory = torch.randn(
-            size=condition_data.shape, 
-            dtype=condition_data.dtype,
-            device=condition_data.device,
-            generator=generator)
+        if gt_noise is not None:
+            if gt_noise.dim() == 2:
+                gt_noise = gt_noise.unsqueeze(0)
+            if gt_noise.dim() != 3:
+                raise ValueError(f"gt_noise must have 2 or 3 dims, got shape={tuple(gt_noise.shape)}")
+            if gt_noise.shape[-2:] != condition_data.shape[-2:]:
+                raise ValueError(
+                    "gt_noise shape mismatch: "
+                    f"expected (*, {condition_data.shape[-2]}, {condition_data.shape[-1]}), "
+                    f"got {tuple(gt_noise.shape)}"
+                )
+            if gt_noise.shape[0] not in (1, condition_data.shape[0]):
+                raise ValueError(
+                    "gt_noise batch dimension must be 1 or match batch size, "
+                    f"got {gt_noise.shape[0]} for batch {condition_data.shape[0]}"
+                )
+            trajectory = gt_noise.to(
+                dtype=condition_data.dtype,
+                device=condition_data.device)
+            if trajectory.shape[0] == 1 and condition_data.shape[0] != 1:
+                trajectory = trajectory.expand(condition_data.shape[0], -1, -1)
+            step_generator = None
+        else:
+            trajectory = torch.randn(
+                size=condition_data.shape, 
+                dtype=condition_data.dtype,
+                device=condition_data.device,
+                generator=generator)
+            step_generator = generator
     
         # set step values
         scheduler.set_timesteps(self.num_inference_steps)
@@ -253,7 +278,7 @@ class DiffusionUnetMoEImagePolicy(BasePolicy):
             # 3. compute previous image: x_t -> x_t-1
             trajectory = scheduler.step(
                 model_output, t, trajectory, 
-                generator=generator,
+                generator=step_generator,
                 **kwargs
                 ).prev_sample
         
@@ -263,7 +288,7 @@ class DiffusionUnetMoEImagePolicy(BasePolicy):
         return trajectory
 
 
-    def predict_action(self, obs_dict: Dict[str, torch.Tensor], metrics=None) -> Dict[str, torch.Tensor]:
+    def predict_action(self, obs_dict: Dict[str, torch.Tensor], metrics=None, gt_noise=None) -> Dict[str, torch.Tensor]:
         """
         obs_dict: must include "obs" key
         result: must include "action" key
@@ -315,7 +340,8 @@ class DiffusionUnetMoEImagePolicy(BasePolicy):
             cond_data, 
             cond_mask,
             local_cond=local_cond,
-            global_cond=global_cond)
+            global_cond=global_cond,
+            gt_noise=gt_noise)
         
         # unnormalize prediction
         naction_pred = nsample[...,:Da]

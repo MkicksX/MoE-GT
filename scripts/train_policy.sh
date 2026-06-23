@@ -10,6 +10,7 @@ source "${SCRIPT_DIR}/_runtime_env.sh"
 
 DEBUG=False
 save_ckpt=True
+wandb_mode_default="${MOEDP_WANDB_MODE:-online}"
 
 alg_name=${1}
 task_name=${2}
@@ -31,6 +32,7 @@ config_name=${alg_name}
 addition_info=${3}
 seed=${4}
 gpu_id=${5}
+extra_args=("${@:6}")
 n_demo=100
 
 exp_name=${task_name}-${alg_name}-${addition_info}
@@ -44,8 +46,8 @@ if [ $DEBUG = True ]; then
     echo -e "\033[33mDebug mode!\033[0m"
     echo -e "\033[33mDebug mode!\033[0m"
 else
-    wandb_mode=online
-    echo -e "\033[33mTrain mode\033[0m"
+    wandb_mode=${wandb_mode_default}
+    echo -e "\033[33mTrain mode (wandb: ${wandb_mode})\033[0m"
 fi
 
 cd "${MOEDP_REPO_ROOT}/moe-dp"
@@ -58,10 +60,14 @@ export CUDA_VISIBLE_DEVICES=${gpu_id}
     hydra.run.dir=${run_dir} \
     training.debug=$DEBUG \
     training.seed=${seed} \
+    training.resume=False \
     training.device="cuda:0" \
     exp_name=${exp_name} \
     logging.mode=${wandb_mode} \
+    logging.resume=False \
     task.env_runner._target_="moe_dp.env_runner.mimicgen_runner_eval_reset_obj_async.MimicgenRunner" \
     checkpoint.save_ckpt=${save_ckpt} \
+    checkpoint.save_last_ckpt=False \
     multi_run.run_dir=${run_dir} \
-    task.n_demo=${n_demo}
+    task.n_demo=${n_demo} \
+    "${extra_args[@]}"

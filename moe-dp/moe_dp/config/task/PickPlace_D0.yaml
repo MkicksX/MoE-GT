@@ -1,0 +1,7 @@
+defaults:
+  - mimicgen_image
+  - _self_
+
+name: PickPlace_D0
+
+# Extra MimicGen core task.

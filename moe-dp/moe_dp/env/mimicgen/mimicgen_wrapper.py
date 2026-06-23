@@ -9,20 +9,7 @@ import collections
 import robomimic.utils.env_utils as EnvUtils
 import robomimic.utils.obs_utils as ObsUtils
 import mimicgen.env_interfaces.robosuite 
-
-
-MIMICGEN_INTERFACE_BY_ENV_NAME = {
-    "Coffee_Preparation_T0": "MG_CoffeePreparation",
-    "CoffeePreparation_D1": "MG_CoffeePreparation",
-    "Kitchen_Cleanup_T0": "MG_KitchenCleanup",
-    "KitchenCleanupEnv": "MG_KitchenCleanup",
-    "Hammer_Cleanup_T0": "MG_HammerCleanup",
-    "Table_Cleanup_T0": "MG_TableCleanup",
-    "TableCleanup_D0": "MG_TableCleanup",
-    "Kitchen_T0": "MG_Kitchen",
-    "Mug_Cleanup_T0": "MG_MugCleanup",
-    "MugCleanup_D0": "MG_MugCleanup",
-}
+from moe_dp.task_registry import get_interface_name
 
 
 def create_env(env_meta, shape_meta, enable_render=True):
@@ -70,10 +57,10 @@ class MimicgenEnv(gym.Env):
         self.image_size=480
 
         # MimicGen env inference is used to derive task_step for each task.
-        mimicgen_env_inference_name = MIMICGEN_INTERFACE_BY_ENV_NAME.get(
-            task_name,
-            f"MG_{task_name.split('_')[0]}"
-        )
+        try:
+            mimicgen_env_inference_name = get_interface_name(task_name)
+        except KeyError:
+            mimicgen_env_inference_name = f"MG_{task_name.split('_')[0]}"
         #Reference https://github.com/NVlabs/mimicgen/blob/4c7b46e6a912c49cf9072e4c0f873e1aadd42b24/mimicgen/scripts/generate_dataset.py#L261-L265
         self.mimicgen_env_inference = getattr(mimicgen.env_interfaces.robosuite, mimicgen_env_inference_name)(env.base_env)
 
@@ -122,7 +109,17 @@ class MimicgenEnv(gym.Env):
         self.step_counter_in_trigger = step_counter_in_trigger
 
     def get_task_step(self):
-        task_step = self.mimicgen_env_inference.get_task_step()
+        if hasattr(self.mimicgen_env_inference, "get_task_step"):
+            task_step = self.mimicgen_env_inference.get_task_step()
+        else:
+            # Generic fallback for tasks that only expose ordered subtask
+            # completion signals through the standard MimicGen interface.
+            task_step = 0
+            for done in self.mimicgen_env_inference.get_subtask_term_signals().values():
+                if int(done):
+                    task_step += 1
+                else:
+                    break
         return np.array([task_step], dtype=int) 
 
 

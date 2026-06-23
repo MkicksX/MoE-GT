@@ -19,6 +19,7 @@ from moe_dp.policy.base_policy import BasePolicy
 from moe_dp.common.pytorch_util import dict_apply
 from moe_dp.env_runner.base_runner import BaseRunner
 from moe_dp.env.mimicgen.mimicgen_wrapper import MimicgenEnv
+from moe_dp.task_registry import get_reset_objs
 import robomimic.utils.file_utils as FileUtils
 import robomimic.utils.env_utils as EnvUtils
 import robomimic.utils.obs_utils as ObsUtils
@@ -68,6 +69,7 @@ class MimicgenRunner(BaseRunner):
             n_envs=None,
             device="cuda:0",
             exp_name=None,
+            gt_noise_path=None,
         ):
         super().__init__(output_dir)
 
@@ -164,84 +166,9 @@ class MimicgenRunner(BaseRunner):
         env_init_fn_dills = list()
 
         self.task_name=env_meta['env_name']
-        TASK_RESET_KEY_BY_ENV_NAME = {
-            "Coffee_Preparation_T0": "CoffeePreparation",
-            "Kitchen_Cleanup_T0": "KitchenCleanupEnv",
-            "KitchenCleanupEnv": "KitchenCleanupEnv",
-            "Hammer_Cleanup_T0": "HammerCleanup",
-            "Table_Cleanup_T0": "TableCleanup",
-            "TableCleanup_D0": "TableCleanup",
-            "Kitchen_T0": "Kitchen",
-            "Mug_Cleanup_T0": "MugCleanup",
-            "MugCleanup_D0": "MugCleanup",
-        }
-        ALL_TASK_RESET_DICT = {
-            "HammerCleanup": {
-                "reset_objs": [
-                    {
-                        "reset_obj_name": "hammer_joint0",
-                        "reset_trigger_step": 2,
-                        "reset_delay_steps": 4 
-                    }
-                ]
-            },
-            'MugCleanup':{
-                "reset_objs": [ {
-                        "reset_obj_name": "cleanup_object_joint0",
-                        "reset_trigger_step": 2,
-                        "reset_delay_steps": 4  
-                    }]
-            },
-            "Kitchen": {
-                "reset_objs": [
-                    {
-                        "reset_obj_name": "PotObject_joint0",
-                        "reset_trigger_step": 2,
-                        "reset_delay_steps": 3 
-                    },
-                    {
-                        "reset_obj_name": "cube_bread_joint0",
-                        "reset_trigger_step": 4,
-                        "reset_delay_steps": 2  
-                    },
-
-                ]},
-            "CoffeePreparation":{
-                "reset_objs": [
-                    {
-                        "reset_obj_name": "mug_joint0",
-                        "reset_trigger_step": 1,
-                        "reset_delay_steps": 2  
-                    },
-                ]},
-            "KitchenCleanupEnv":{
-                "reset_objs":[
-                    {
-                        "reset_obj_name": "cube_bread_joint0",
-                        "reset_trigger_step": 1,
-                        "reset_delay_steps": 4 
-                    },
-                ]
-            },
-            "TableCleanup":{
-                "reset_objs": [
-                    {
-                        "reset_obj_name": "hammer_joint0",
-                        "reset_trigger_step": 1,
-                        "reset_delay_steps": 4 
-                    }
-                  ]
-            }
-
-        }
-        task_reset_key = TASK_RESET_KEY_BY_ENV_NAME.get(
-            self.task_name,
-            self.task_name.split('_')[0]
-        )
-        task_reset_dict = ALL_TASK_RESET_DICT.get(task_reset_key)
-        if task_reset_dict is None:
+        reset_objs_list = get_reset_objs(self.task_name)
+        if reset_objs_list is None:
             raise KeyError(f"Unsupported MimicGen reset task: {self.task_name}")
-        reset_objs_list = task_reset_dict.get('reset_objs')
         self.reset_objs_list = reset_objs_list
 
         # norm test without any reset
@@ -342,11 +269,22 @@ class MimicgenRunner(BaseRunner):
         self.rotation_transformer = rotation_transformer
         self.abs_action = abs_action
         self.tqdm_interval_sec = tqdm_interval_sec
+        self.gt_noise = None
+        if gt_noise_path is not None:
+            gt_noise_path = os.path.expanduser(gt_noise_path)
+            if not os.path.isfile(gt_noise_path):
+                raise FileNotFoundError(f"GT noise file does not exist: {gt_noise_path}")
+            self.gt_noise = torch.tensor(np.load(gt_noise_path), dtype=torch.float32)
 
     def run(self, policy: BasePolicy):
         device = policy.device
         dtype = policy.dtype
         env = self.env
+        gt_noise = getattr(self, "gt_noise", None)
+        if gt_noise is not None:
+            if not torch.is_tensor(gt_noise):
+                gt_noise = torch.tensor(gt_noise, dtype=torch.float32)
+            gt_noise = gt_noise.to(device=device)
         # plan for rollout
         n_envs = len(self.env_fns)
         n_inits = len(self.env_init_fn_dills)
@@ -405,7 +343,10 @@ class MimicgenRunner(BaseRunner):
                 
                 # run policy
                 with torch.no_grad():
-                    action_dict = policy.predict_action(obs_dict)
+                    if gt_noise is None:
+                        action_dict = policy.predict_action(obs_dict)
+                    else:
+                        action_dict = policy.predict_action(obs_dict, gt_noise=gt_noise)
                 # device_transfer
                 np_action_dict = dict_apply(action_dict,
                     lambda x: x.detach().to('cpu').numpy())

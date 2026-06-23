@@ -13,6 +13,7 @@ DEFAULT_GPU_ID=0
 DEFAULT_N_ENVS=25
 DEFAULT_N_TEST=50
 DEFAULT_N_TEST_VIS=20
+DEFAULT_GT_NOISE=""
 
 print_usage() {
     cat <<'EOF'
@@ -54,6 +55,7 @@ Optional arguments:
   --n-test        Number of test episodes per setting (default: 50)
   --n-test-vis    Number of recorded videos per setting (default: 20)
   --debug         Run rollout with training.debug=True and offline logging
+  --gt-noise      Optional .npy Golden Ticket path for inference-time evaluation
   -h, --help      Show this help message
 EOF
 }
@@ -76,6 +78,7 @@ checkpoint_path=""
 n_envs="${DEFAULT_N_ENVS}"
 n_test="${DEFAULT_N_TEST}"
 n_test_vis="${DEFAULT_N_TEST_VIS}"
+gt_noise_path="${DEFAULT_GT_NOISE}"
 
 parse_named_args() {
     while [[ $# -gt 0 ]]; do
@@ -120,6 +123,10 @@ parse_named_args() {
                 DEBUG=True
                 shift
                 ;;
+            --gt-noise)
+                gt_noise_path="${2:-}"
+                shift 2
+                ;;
             -h|--help)
                 print_usage
                 exit 0
@@ -149,6 +156,7 @@ parse_legacy_args() {
     n_envs="${7:-$DEFAULT_N_ENVS}"
     n_test="${8:-$DEFAULT_N_TEST}"
     n_test_vis="${9:-$DEFAULT_N_TEST_VIS}"
+    gt_noise_path="${10:-$DEFAULT_GT_NOISE}"
 }
 
 if [[ $# -eq 0 ]]; then
@@ -198,6 +206,11 @@ if [[ ! -f "$checkpoint_path" ]]; then
     exit 1
 fi
 
+if [[ -n "$gt_noise_path" && "$alg_name" != "dp_unet_mlp_moe" && "$alg_name" != "dp_unet" ]]; then
+    echo "Error: GT evaluation is only enabled for dp_unet-style image policies in the current stage."
+    exit 1
+fi
+
 require_integer "$seed" "seed"
 require_integer "$gpu_id" "gpu"
 require_integer "$n_envs" "n-envs"
@@ -228,6 +241,9 @@ echo "Checkpoint: $checkpoint_path"
 echo "Concurrent environments: $n_envs"
 echo "Test episodes per setting: $n_test"
 echo "Recorded videos per setting: $n_test_vis"
+if [[ -n "$gt_noise_path" ]]; then
+    echo "GT noise: $gt_noise_path"
+fi
 
 if [ $DEBUG = True ]; then
     wandb_mode=offline
@@ -235,13 +251,19 @@ if [ $DEBUG = True ]; then
     echo -e "\033[33mDebug mode!\033[0m"
     echo -e "\033[33mDebug mode!\033[0m"
 else
-    wandb_mode=online
-    echo -e "\033[33mTrain mode\033[0m"
+    wandb_mode="${MOEDP_WANDB_MODE:-online}"
+    echo -e "\033[33mTrain mode (wandb: ${wandb_mode})\033[0m"
 fi
 
 cd "${MOEDP_REPO_ROOT}/moe-dp"
 
 export CUDA_VISIBLE_DEVICES=${gpu_id}
+gt_noise_override="task.env_runner.gt_noise_path=null"
+if [[ -n "$gt_noise_path" ]]; then
+    gt_noise_override="+task.env_runner.gt_noise_path=${gt_noise_path}"
+else
+    gt_noise_override="+task.env_runner.gt_noise_path=null"
+fi
 "${MOEDP_PYTHON_BIN}" rollout_mimicgen_async.py --config-name=${config_name}.yaml \
     task=${task} \
     task_name=${task_name} \
@@ -258,4 +280,5 @@ export CUDA_VISIBLE_DEVICES=${gpu_id}
     logging.mode=${wandb_mode} \
     multi_run.run_dir=${run_dir} \
     +rollout.checkpoint_path="${checkpoint_path}" \
-    +rollout.output_subdir="rollout"
+    +rollout.output_subdir="rollout" \
+    "${gt_noise_override}"

@@ -87,7 +87,7 @@ training:
   device: "cuda:0"
   seed: 42
   debug: False
-  resume: True
+  resume: False
   # optimization
   lr_scheduler: cosine
   lr_warmup_steps: 500
@@ -115,7 +115,7 @@ logging:
   mode: online
   name: ${exp_name}_${training.seed}
   project: Debug_clean_code
-  resume: true
+  resume: false
   tags:
   - ${name}
 
@@ -125,7 +125,7 @@ checkpoint:
     monitor_key: test_mean_score
     mode: max
     k: 1
-    format_str: 'epoch={epoch:04d}-test_mean_score={test_mean_score:.3f}.ckpt'
+    format_str: 'epoch-{epoch:04d}-test_mean_score-{test_mean_score:.3f}.ckpt'
   save_last_ckpt: True
   save_last_snapshot: False
 

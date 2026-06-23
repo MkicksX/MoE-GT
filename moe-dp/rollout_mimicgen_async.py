@@ -12,20 +12,13 @@ import threading
 from hydra.core.hydra_config import HydraConfig
 from moe_dp.policy.base_policy import BasePolicy
 import datetime
+from moe_dp.task_registry import get_max_steps
 OmegaConf.register_new_resolver("eval", eval, replace=True)
 
 APP_ROOT = pathlib.Path(__file__).resolve().parent
 REPO_ROOT = APP_ROOT.parent
 
-max_steps = {
-    "Mug_Cleanup_T0": 700,
-    "Coffee_Preparation_T0": 1200,
-    "Hammer_Cleanup_T0": 500,
-    "Kitchen_T0": 1200,
-    "Kitchen_Cleanup_T0": 900,
-    "Table_Cleanup_T0": 1000,
-}
-OmegaConf.register_new_resolver("get_max_steps", lambda x: max_steps[x], replace=True)
+OmegaConf.register_new_resolver("get_max_steps", get_max_steps, replace=True)
 
 
 def _resolve_repo_path(path_value):
@@ -228,9 +221,9 @@ class RolloutWorkspace:
                 return pathlib.Path(self.output_dir_seed).joinpath('checkpoints', f'{tag}.ckpt')
             else:
                 return pathlib.Path(self.output_dir).joinpath('checkpoints', f'{tag}.ckpt')
-        elif tag=='best': 
-            # the checkpoints are saved as format: epoch={}-test_mean_score={}.ckpt
-            # find the best checkpoint
+        elif tag=='best':
+            # Support both the legacy epoch={}-test_mean_score={}.ckpt
+            # naming and the current epoch-{}-test_mean_score-{}.ckpt naming.
             checkpoint_dir = pathlib.Path(self.output_dir).joinpath('checkpoints')
             all_checkpoints = os.listdir(checkpoint_dir)
             best_ckpt = None
@@ -238,10 +231,20 @@ class RolloutWorkspace:
             for ckpt in all_checkpoints:
                 if 'latest' in ckpt:
                     continue
-                score = float(ckpt.split('test_mean_score=')[1].split('.ckpt')[0])
+                score = None
+                if 'test_mean_score=' in ckpt:
+                    score = float(ckpt.split('test_mean_score=')[1].split('.ckpt')[0])
+                elif 'test_mean_score-' in ckpt:
+                    score = float(ckpt.rsplit('test_mean_score-', 1)[1].split('.ckpt')[0])
+                else:
+                    continue
                 if score > best_score:
                     best_ckpt = ckpt
                     best_score = score
+            if best_ckpt is None:
+                raise FileNotFoundError(
+                    f"No best checkpoint matching test_mean_score was found under {checkpoint_dir}"
+                )
             return pathlib.Path(self.output_dir).joinpath('checkpoints', best_ckpt)
         else:
             raise NotImplementedError(f"tag {tag} not implemented")

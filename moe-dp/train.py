@@ -22,6 +22,7 @@ from moe_dp.common.checkpoint_util import TopKCheckpointManager
 from moe_dp.common.pytorch_util import dict_apply, optimizer_to
 from moe_dp.model.diffusion.ema_model import EMAModel
 from moe_dp.model.common.lr_scheduler import get_scheduler
+from moe_dp.task_registry import get_max_steps
 
 OmegaConf.register_new_resolver("eval", eval, replace=True)
 
@@ -29,15 +30,7 @@ APP_ROOT = pathlib.Path(__file__).resolve().parent
 REPO_ROOT = APP_ROOT.parent
 
 
-max_steps = {
-    "Mug_Cleanup_T0": 700,
-    "Coffee_Preparation_T0": 1200,
-    "Hammer_Cleanup_T0": 500,
-    "Kitchen_T0": 1200,
-    "Kitchen_Cleanup_T0": 900,
-    "Table_Cleanup_T0": 1000,
-}
-OmegaConf.register_new_resolver("get_max_steps", lambda x: max_steps[x], replace=True)
+OmegaConf.register_new_resolver("get_max_steps", get_max_steps, replace=True)
 
 OmegaConf.register_new_resolver("split_before_underscore", lambda x: x.split("_")[0])
 OmegaConf.register_new_resolver("capitalize", lambda x: x.capitalize())
@@ -62,7 +55,12 @@ def _resolve_repo_path(path_value):
 def _resolve_cfg_paths(cfg: OmegaConf):
     if "task" in cfg and "dataset" in cfg.task and "dataset_path" in cfg.task.dataset:
         cfg.task.dataset.dataset_path = str(_resolve_repo_path(cfg.task.dataset.dataset_path))
-    if "task" in cfg and "env_runner" in cfg.task and "dataset_path" in cfg.task.env_runner:
+    if (
+        "task" in cfg
+        and "env_runner" in cfg.task
+        and cfg.task.env_runner is not None
+        and "dataset_path" in cfg.task.env_runner
+    ):
         cfg.task.env_runner.dataset_path = str(_resolve_repo_path(cfg.task.env_runner.dataset_path))
 
 
@@ -123,7 +121,7 @@ class TrainWorkspace:
             RUN_CKPT = False
             verbose = True
         else:
-            RUN_ROLLOUT = True
+            RUN_ROLLOUT = cfg.task.env_runner is not None
             RUN_CKPT = True
             verbose = False
         
@@ -175,18 +173,11 @@ class TrainWorkspace:
                 cfg.ema,
                 model=self.ema_model)
 
-        # # # configure env
-        env_runner: BaseRunner
-        env_runner = hydra.utils.instantiate(
-            cfg.task.env_runner,
-            output_dir=self.output_dir,exp_name=cfg.exp_name)
-        if env_runner is not None:
-            assert isinstance(env_runner, BaseRunner)
-        
         cfg.logging.name = str(cfg.logging.name)
         cprint("-----------------------------", "yellow")
         cprint(f"[WandB] group: {cfg.logging.group}", "yellow")
         cprint(f"[WandB] name: {cfg.logging.name}", "yellow")
+        cprint(f"[WandB] mode: {cfg.logging.mode}", "yellow")
         cprint("-----------------------------", "yellow")
         # configure logging
         wandb_run = wandb.init(
@@ -258,6 +249,16 @@ class TrainWorkspace:
                         ema.step(self.model)
                     t1_4 = time.time()
 
+                    if os.environ.get("MOEDP_LOG_CUDA_MEM", "0") == "1" and torch.cuda.is_available():
+                        step_log['cuda_max_memory_allocated_mb'] = torch.cuda.max_memory_allocated(device) / (1024 ** 2)
+                        step_log['cuda_max_memory_reserved_mb'] = torch.cuda.max_memory_reserved(device) / (1024 ** 2)
+                        print(
+                            "[CUDA_MEM] allocated_mb={:.1f} reserved_mb={:.1f}".format(
+                                step_log['cuda_max_memory_allocated_mb'],
+                                step_log['cuda_max_memory_reserved_mb'],
+                            )
+                        )
+
                     raw_loss_cpu = raw_loss.item()
                     tepoch.set_postfix(loss=raw_loss_cpu, refresh=False)
                     train_losses.append(raw_loss_cpu)
@@ -301,17 +302,34 @@ class TrainWorkspace:
             policy.eval()
 
             # run rollout
-            if (self.epoch % cfg.training.rollout_every) == 0 and RUN_ROLLOUT and env_runner is not None:
+            if (
+                cfg.training.rollout_every is not None
+                and cfg.training.rollout_every > 0
+                and (self.epoch % cfg.training.rollout_every) == 0
+                and RUN_ROLLOUT
+                and cfg.task.env_runner is not None
+            ):
                 t3 = time.time()
-                # runner_log = env_runner.run(policy, dataset=dataset)
+                env_runner: BaseRunner = hydra.utils.instantiate(
+                    cfg.task.env_runner,
+                    output_dir=self.output_dir,
+                    exp_name=cfg.exp_name,
+                )
+                assert isinstance(env_runner, BaseRunner)
                 runner_log = env_runner.run(policy)
+                del env_runner
                 t4 = time.time()
                 # print(f"rollout time: {t4-t3:.3f}")
                 # log all
                 step_log.update(runner_log)            
                 
             # run validation
-            if (self.epoch % cfg.training.val_every) == 0 and RUN_VALIDATION:
+            if (
+                cfg.training.val_every is not None
+                and cfg.training.val_every > 0
+                and (self.epoch % cfg.training.val_every) == 0
+                and RUN_VALIDATION
+            ):
                 with torch.no_grad():
                     val_losses = list()
                     with tqdm.tqdm(val_dataloader, desc=f"Validation epoch {self.epoch}", 
@@ -329,7 +347,11 @@ class TrainWorkspace:
                         step_log['val_loss'] = val_loss
 
             # run diffusion sampling on a training batch
-            if (self.epoch % cfg.training.sample_every) == 0:
+            if (
+                cfg.training.sample_every is not None
+                and cfg.training.sample_every > 0
+                and (self.epoch % cfg.training.sample_every) == 0
+            ):
                 with torch.no_grad():
                     # sample trajectory from training set, and evaluate difference
                     batch = dict_apply(train_sampling_batch, lambda x: x.to(device, non_blocking=True))
@@ -346,11 +368,16 @@ class TrainWorkspace:
                     del pred_action
                     del mse
 
-            if env_runner is None:
-                step_log['test_mean_score'] = - train_loss
+            if 'test/mean_score' in step_log and 'test_mean_score' not in step_log:
+                step_log['test_mean_score'] = step_log['test/mean_score']
                 
             # checkpoint
-            if (self.epoch % cfg.training.checkpoint_every) == 0 and cfg.checkpoint.save_ckpt:
+            if (
+                cfg.training.checkpoint_every is not None
+                and cfg.training.checkpoint_every > 0
+                and (self.epoch % cfg.training.checkpoint_every) == 0
+                and cfg.checkpoint.save_ckpt
+            ):
                 # checkpointing
                 if cfg.checkpoint.save_last_ckpt:
                     self.save_checkpoint()
@@ -366,7 +393,10 @@ class TrainWorkspace:
                 # We can't copy the last checkpoint here
                 # since save_checkpoint uses threads.
                 # therefore at this point the file might have been empty!
-                topk_ckpt_path = topk_manager.get_ckpt_path(metric_dict)
+                monitor_key = cfg.checkpoint.topk.monitor_key
+                topk_ckpt_path = None
+                if monitor_key in metric_dict:
+                    topk_ckpt_path = topk_manager.get_ckpt_path(metric_dict)
 
                 if topk_ckpt_path is not None:
                     self.save_checkpoint(path=topk_ckpt_path)
@@ -463,9 +493,10 @@ class TrainWorkspace:
     def get_checkpoint_path(self, tag='latest'):
         if tag=='latest':
             return pathlib.Path(self.output_dir).joinpath('checkpoints', f'{tag}.ckpt')
-        elif tag=='best': 
-            # the checkpoints are saved as format: epoch={}-test_mean_score={}.ckpt
-            # find the best checkpoint
+        elif tag=='best':
+            # Find the best checkpoint from either the legacy
+            # epoch={}-test_mean_score={}.ckpt naming or the current
+            # epoch-{}-test_mean_score-{}.ckpt naming.
             checkpoint_dir = pathlib.Path(self.output_dir).joinpath('checkpoints')
             all_checkpoints = os.listdir(checkpoint_dir)
             best_ckpt = None
@@ -473,7 +504,13 @@ class TrainWorkspace:
             for ckpt in all_checkpoints:
                 if 'latest' in ckpt:
                     continue
-                score = float(ckpt.split('test_mean_score=')[1].split('.ckpt')[0])
+                score = None
+                if 'test_mean_score=' in ckpt:
+                    score = float(ckpt.split('test_mean_score=')[1].split('.ckpt')[0])
+                elif 'test_mean_score-' in ckpt:
+                    score = float(ckpt.rsplit('test_mean_score-', 1)[1].split('.ckpt')[0])
+                else:
+                    continue
                 if score > best_score:
                     best_ckpt = ckpt
                     best_score = score
